@@ -44,6 +44,12 @@ import openmm as mm
 from openmm import unit
 import nv_openmm_plugin as nv
 
+# Guard against nv.NonbondedForce fixed-point cutoff energy overflow (+2^31 -> -2^31 kJ/mol)
+# on cross-state evaluation of decoupled dummy overlaps, and against 0*Inf=NaN at r -> 0.
+# See https://github.com/NVIDIA/cuPotential/issues/13
+R_FLOOR_NM = 2e-3
+CUSTOM_ENERGY_CAP_KJ_MOL = 1e5
+
 
 def scalar(value, units):
     return value.value_in_unit(units) if unit.is_quantity(value) else float(value)
@@ -149,12 +155,13 @@ def combine_nonbonded(stock_nonbonded, stock_custom_nonbonded):
     s1, s2 = (particle(sigma_terms, suffix) for suffix in ("1", "2"))
     e1, e2 = (particle(epsilon_terms, suffix) for suffix in ("1", "2"))
     sr6 = prefix + "sr6"
+    r_safe = prefix + "r_safe"
     stock_lj_energy = f"4*sqrt(({e1})*({e2}))*{sr6}*({sr6}-1)"
-    definitions = [f"{sr6}=((({s1})+({s2}))/(2*r))^6"]
+    definitions = [f"{sr6}=((({s1})+({s2}))/(2*{r_safe}))^6"]
 
     # Copy the stock custom expression and parameters, with renamed identifiers
     # to avoid collisions with the ordinary LJ definitions above.
-    names = {}
+    names = {"r": r_safe}
     rows = [stock_custom_nonbonded.getParticleParameters(i) for i in range(n)]
     for i in range(stock_custom_nonbonded.getNumPerParticleParameters()):
         source = stock_custom_nonbonded.getPerParticleParameterName(i)
@@ -167,8 +174,9 @@ def combine_nonbonded(stock_nonbonded, stock_custom_nonbonded):
     definitions.extend(rename(piece, names) for piece in pieces[1:])
     selected = prefix + "selected"
     definitions.append(f"{selected}=" + group_mask(stock_custom_nonbonded, add_field))
+    definitions.append(f"{r_safe}=max(r,{R_FLOOR_NM})")
     # select also suppresses undefined softcore branches for excluded regions.
-    energy = f"({stock_lj_energy})+{selected}*select({selected},({custom_energy}),0)"
+    energy = f"({stock_lj_energy})+{selected}*select({selected},min(({custom_energy}),{CUSTOM_ENERGY_CAP_KJ_MOL:.1f}),0)"
 
     # One force, one direct pair traversal. Copy charges, exception laws, and
     # parameter offsets, using the default Prolate splitting and box safety.
